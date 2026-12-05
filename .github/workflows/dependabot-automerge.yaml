@@ -1,9 +1,11 @@
 name: Dependabot auto-merge
 
-# Inline copy of devfibre/shared-workflows dependabot-automerge.yaml: a public
-# repository cannot call a reusable workflow from a private one.
-# Minor/patch Dependabot PRs get auto-merge enabled; GitHub merges once the
-# required status checks of the org ruleset are green. Majors stay open.
+# Inline copy of devfibre/shared-workflows dependabot-automerge.yaml (v1.7.0):
+# a public repository cannot call a reusable workflow from a private one.
+# Keep it in sync with that file when it changes.
+# Minor/patch Dependabot PRs merge only after every other check on the head
+# commit passed (fail closed: no checks, a failed check or a timeout leave the
+# PR open). Majors stay open for review.
 on:
   pull_request:
 
@@ -11,27 +13,91 @@ permissions:
   contents: read
 
 jobs:
+  # The repo has no other CI, so this is the check the merge waits for.
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint workflows
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
   merge:
+    needs: [actionlint]
     # Only Dependabot's own PRs, never a human push onto a Dependabot branch.
     if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     permissions:
       contents: write
       pull-requests: write
+      checks: read
+      statuses: read
     steps:
       - id: meta
-        uses: dependabot/fetch-metadata@v2
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
 
       # Allowlist: only minor and patch. Majors and anything without a semver
       # type (e.g. Docker digests, unknown) stay open for review. For grouped
       # PRs fetch-metadata reports the largest update in the group.
-      - name: Enable auto-merge
-        if: >-
-          steps.meta.outputs.update-type == 'version-update:semver-minor' ||
-          steps.meta.outputs.update-type == 'version-update:semver-patch'
+      - name: Check update type
+        id: type
+        env:
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+        run: |
+          case "$UPDATE_TYPE" in
+            version-update:semver-minor|version-update:semver-patch)
+              echo "merge=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::notice::Not auto-merging '${UPDATE_TYPE:-unknown}', needs manual review"
+              echo "merge=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Wait for all other checks to pass
+        if: steps.type.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SELF: ${{ job.check_run_id }}
+          WAIT_MINUTES: 20
+        run: |
+          if [ -z "$SELF" ]; then
+            echo "::error::job.check_run_id is empty, cannot tell this job apart from the checks to wait for"; exit 1
+          fi
+          deadline=$((SECONDS + WAIT_MINUTES * 60))
+          while :; do
+            # One line per check: <state> <name>; state is pending, ok or failed.
+            if ! runs=$(gh api --paginate "repos/$REPO/commits/$SHA/check-runs?per_page=100" --jq \
+                  ".check_runs[] | select(.id != $SELF) | [(if .status != \"completed\" then \"pending\" elif (.conclusion | IN(\"success\",\"skipped\",\"neutral\")) then \"ok\" else \"failed\" end), .name] | @tsv") ||
+               ! statuses=$(gh api "repos/$REPO/commits/$SHA/status" --jq \
+                  '.statuses[] | [(if .state == "success" then "ok" elif .state == "pending" then "pending" else "failed" end), .context] | @tsv'); then
+              echo "::error::Cannot read checks. Grant the calling job 'checks: read' and 'statuses: read'."
+              exit 1
+            fi
+            all=$(printf '%s\n%s\n' "$runs" "$statuses" | sed '/^$/d')
+            printf '%s\n' "$all"
+            if grep -q '^failed' <<< "$all"; then
+              echo "::error::A check failed, not merging"; exit 1
+            fi
+            if ! grep -q '^pending' <<< "$all"; then
+              if ! grep -q '^ok' <<< "$all"; then
+                echo "::error::No checks ran on $SHA, refusing to merge unchecked"; exit 1
+              fi
+              echo "All checks passed"; exit 0
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::Checks still pending after $WAIT_MINUTES minutes"; exit 1
+            fi
+            echo "Waiting for pending checks"
+            sleep 20
+          done
+
+      - name: Merge
+        if: steps.type.outputs.merge == 'true'
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
+          SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ github.token }}
           METHOD: squash
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
@@ -39,26 +105,25 @@ jobs:
           case "$METHOD" in squash|merge|rebase) ;; *)
             echo "::error::merge-method must be squash, merge or rebase"; exit 1 ;;
           esac
-          echo "$UPDATE_TYPE: enabling auto-merge ($METHOD)"
-          # --auto: GitHub merges only once the required status checks of the
-          # ruleset are green. Without required checks it merges right away,
-          # which is safe because callers run this job after their checks.
-          if ! gh pr merge --auto "--$METHOD" "$PR_URL" 2> err.txt; then
+          echo "$UPDATE_TYPE: merging ($METHOD)"
+          # --match-head-commit: only the commit whose checks were verified above.
+          # --auto additionally honours whatever the ruleset requires. When several
+          # Dependabot PRs land at once GitHub answers "Base branch was modified", so retry.
+          for attempt in 1 2 3 4 5; do
+            if gh pr merge --auto "--$METHOD" --match-head-commit "$SHA" "$PR_URL" 2> err.txt; then
+              exit 0
+            fi
             cat err.txt
             if grep -qi 'auto merge is not allowed\|enablePullRequestAutoMerge' err.txt; then
-              # Repo has "Allow auto-merge" off: fall back to a direct merge,
-              # gated by the caller's needs: on its checks.
+              # "Allow auto-merge" is off: merge directly, the checks were verified above.
               echo "::warning::Allow auto-merge is off in this repository; merging directly"
-              gh pr merge "--$METHOD" "$PR_URL"
-            else
+              gh pr merge "--$METHOD" --match-head-commit "$SHA" "$PR_URL"
+              exit 0
+            fi
+            if ! grep -qi 'base branch was modified' err.txt; then
               exit 1
             fi
-          fi
-
-      - name: Skip
-        if: >-
-          steps.meta.outputs.update-type != 'version-update:semver-minor' &&
-          steps.meta.outputs.update-type != 'version-update:semver-patch'
-        env:
-          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
-        run: echo "::notice::Not auto-merging '${UPDATE_TYPE:-unknown}', needs manual review"
+            echo "Base branch moved, retry $attempt in 15s"
+            sleep 15
+          done
+          exit 1
